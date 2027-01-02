@@ -1,0 +1,83 @@
+# GT4 R-Spec 1.2.0-rc1 for Windows x64, GT7 HUD build (gt4r-gt7.exe).
+# Stage 1: clean base. No source changes. Shares the data folder with gt4r.exe. Only the exe name differs.
+# Source: sxdot/GT4-SpecII-Revisited 299442d (v1.2.0-rc1). Separate from windows-hud.yml.
+name: windows-gt7
+on:
+  workflow_dispatch: null
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      PYTHONUTF8: '1'
+    steps:
+    - name: Keep LF line endings
+      run: git config --global core.autocrlf false
+    - uses: actions/checkout@v4
+      with:
+        repository: sxdot/GT4-SpecII-Revisited
+        ref: 299442d7978699b017c05b54412c26db28a913fd
+        submodules: recursive
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - name: Check the data folder is the same as rc1
+      shell: bash
+      run: |
+        # gt4r-gt7.exe must read and write the same games, memorycard, mods and config.ini as gt4r.exe.
+        grep -qF 'SDL_GetPrefPath("GT4Revisited", "GT4Revisited")' src/gt4r/app/app.cpp
+        git diff --exit-code
+    - name: MSVC environment
+      run: ./tools/ci/msvc-env.ps1
+    - name: Configure
+      shell: bash
+      run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGT3R_FETCH_SDL=ON -DGT3R_SDL_SHARED=ON -DGT4R_VERSION_SUFFIX=-gt7.1
+    - name: Build the game
+      shell: bash
+      run: cmake --build build --config Release --parallel 4 --target gt4r gt4tool
+    - name: Package
+      shell: bash
+      run: |
+        cmake --install build --config Release --prefix dist/gt4r-gt7
+        mv dist/gt4r-gt7/gt4r.exe dist/gt4r-gt7/gt4r-gt7.exe
+        python <<'LAUNCHER'
+        t = open('packaging/recomplauncher.json', encoding='utf-8').read()
+        old = '"gt4r.exe",'
+        assert t.count(old) == 1, old
+        t = t.replace(old, '"gt4r-gt7.exe",')
+        open('dist/gt4r-gt7/recomplauncher.json', 'w', encoding='utf-8', newline='').write(t)
+        LAUNCHER
+    - uses: actions/upload-artifact@v4
+      with:
+        name: gt4r-gt7-windows-x64
+        path: dist/
+    - name: Unit tests (the download above is already saved)
+      shell: pwsh
+      run: |
+        cmake --build build --config Release --parallel 4 --target gt4r_tests
+        if ($LASTEXITCODE -ne 0) { throw 'building gt4r_tests failed' }
+
+        # The tests link to SDL3.dll (GT3R_SDL_SHARED=ON). Windows looks for it beside the .exe, so copy it there.
+        $exe = Get-Item build/gt4r_tests.exe
+        $sdl = Get-ChildItem build -Recurse -Filter SDL3.dll | Select-Object -First 1
+        if (-not $sdl) { throw 'SDL3.dll was not found anywhere under build/' }
+        if ($sdl.DirectoryName -ne $exe.DirectoryName) { Copy-Item $sdl.FullName $exe.DirectoryName }
+
+        # List every DLL the test program needs and stop with its name if one is missing.
+        $report = dumpbin /nologo /dependents $exe.FullName
+        if ($LASTEXITCODE -ne 0) { throw 'dumpbin failed' }
+        $missing = @()
+        foreach ($line in $report) {
+          if ($line -notmatch '^\s+(\S+\.dll)\s*$') { continue }
+          $name = $Matches[1]
+          if ($name -like 'api-ms-win-*' -or $name -like 'ext-ms-*') { continue } # built into Windows
+          $found = (Test-Path (Join-Path $exe.DirectoryName $name)) -or (Test-Path (Join-Path "$env:SystemRoot\System32" $name))
+          Write-Host "$name found=$found"
+          if (-not $found) { $missing += $name }
+        }
+        if ($missing) { throw "missing DLLs: $($missing -join ', ')" }
+
+        ctest --test-dir build -C Release --output-on-failure
+        if ($LASTEXITCODE -ne 0) { throw 'unit tests failed' }
